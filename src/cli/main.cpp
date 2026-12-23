@@ -88,8 +88,11 @@ static int cmd_worker(const std::vector<std::string>& args) {
   if (backend == "cuda") {
     ex = create_cuda_executor();
     if (!ex || !ex->available()) { std::cerr << "cuda backend unavailable in this build; use cpu\n"; return 1; }
-  } else {
+  } else if (backend == kBackendCpu) {
     ex = std::make_shared<CpuExecutor>();
+  } else {
+    std::cerr << "--backend: '" << backend << "' is not cpu or cuda\n";
+    return 1;
   }
   Worker w(id, host, port, ex, backend);
   auto r = w.run();

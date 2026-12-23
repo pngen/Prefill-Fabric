@@ -21,7 +21,7 @@ struct DispatchResolver : TokenResolver {
     if (it == slices.end())
       return Result<const std::uint32_t*>::err(ErrorCode::unknown_request, "no dispatch slice");
     const auto& s = it->second;
-    if (offset < s.base || (offset + count) > (s.base + s.data.size()))
+    if (offset < s.base || offset - s.base > s.data.size() || count > s.data.size() - (offset - s.base))
       return Result<const std::uint32_t*>::err(ErrorCode::out_of_range, "dispatch slice range");
     return Result<const std::uint32_t*>::ok(s.data.data() + static_cast<std::size_t>(offset - s.base));
   }

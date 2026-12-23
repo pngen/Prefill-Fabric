@@ -149,6 +149,9 @@ void Coordinator::serve_worker(WorkerDescriptor wd, const std::shared_ptr<Connec
     std::lock_guard<std::mutex> sending(conn->send_mtx);
     {
       std::lock_guard<std::mutex> lk(conn_mtx_);
+      // A worker that connects again has given up its previous connection, and
+      // with it the work that was sent there.
+      if (worker_socks_.find(wd.worker_id) != worker_socks_.end()) scheduler_->worker_lost(wd.worker_id);
       const auto r = scheduler_->register_worker(wd);
       if (!r) {
         Message e; e.kind = MsgKind::error; e.error = r.error();
@@ -217,9 +220,9 @@ void Coordinator::serve_client(const std::shared_ptr<Connection>& conn) {
       }
       case MsgKind::query_explain: {
         auto ex = scheduler_->explain(m.request_id);
+        if (!ex) { conn->send_error(ex.error(), m.request_id); break; }
         Message a; a.kind = MsgKind::explain_resp; a.request_id = m.request_id;
-        if (ex) { a.explain = ex.value(); a.attempt_id = ex.value().attempt_id; a.lifecycle = scheduler_->lifecycle(m.request_id).value_or(Lifecycle::submitted); a.generation = scheduler_->current_generation(m.request_id); }
-        else a.error = ex.error();
+        a.explain = ex.value(); a.attempt_id = ex.value().attempt_id; a.lifecycle = scheduler_->lifecycle(m.request_id).value_or(Lifecycle::submitted); a.generation = scheduler_->current_generation(m.request_id);
         conn->send(a);
         break;
       }

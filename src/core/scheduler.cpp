@@ -27,6 +27,7 @@ struct PrefillScheduler::Impl {
   std::unique_ptr<ChunkPlanner> planner;
   MemoryGovernor mem;
   mutable std::mutex mtx;
+  std::mutex persist_mtx;   // held while a snapshot is taken and written
   EventLog events;
   Stats stats;
 
@@ -557,7 +558,7 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
     std::vector<RequestId> rids;
     std::uint64_t total_tokens = 0;
     std::uint64_t total_compute = 0;
-    std::uint64_t max_mem = 0;
+    std::uint64_t total_mem = 0;
     std::map<TenantId, std::uint64_t, std::less<TenantId>> tenant_tokens;
   };
   std::vector<OpenGroup> open;
@@ -582,8 +583,9 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
     if (g.total_compute + ch.compute_estimate > impl_->cfg.max_compute_per_group) {
       d.reasons.push_back({4, "max compute per group exceeded"}); return d;
     }
-    const std::uint64_t newmem = std::max(g.max_mem, ch.memory_estimate_bytes);
-    if (newmem > impl_->cfg.max_memory_per_group) {
+    // Every member holds its own reservation, so the group needs their sum.
+    const std::uint64_t mem_limit = impl_->cfg.max_memory_per_group;
+    if (ch.memory_estimate_bytes > mem_limit || g.total_mem > mem_limit - ch.memory_estimate_bytes) {
       d.reasons.push_back({5, "max memory per group exceeded"}); return d;
     }
     d.compatible = true;
@@ -623,7 +625,7 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
         g.rids.push_back(rid);
         g.total_tokens += ch.token_count;
         g.total_compute += ch.compute_estimate;
-        g.max_mem = std::max(g.max_mem, ch.memory_estimate_bytes);
+        g.total_mem += ch.memory_estimate_bytes;
         g.tenant_tokens[s.request.tenant_id] += ch.token_count;
         placed = true;
         impl_->note(s, "packed into group (compatible)");
@@ -654,7 +656,7 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
       g.rids.push_back(rid);
       g.total_tokens += ch.token_count;
       g.total_compute += ch.compute_estimate;
-      g.max_mem = ch.memory_estimate_bytes;
+      g.total_mem = ch.memory_estimate_bytes;
       g.tenant_tokens[s.request.tenant_id] += ch.token_count;
       open.push_back(std::move(g));
     }
@@ -1314,12 +1316,14 @@ PersistedState PrefillScheduler::export_state() const {
     r.next_chunk_token_start = s.next_chunk_index < s.plan.chunks.size()
         ? s.plan.chunks[s.next_chunk_index].token_start : s.request.remaining_prefill_tokens();
     r.work_kind = s.last_work_kind;
-    r.lifecycle = s.lifecycle;
+    // Nothing is in flight in the process that loads this, so a cancellation
+    // that waits for the chunk boundary has reached it.
+    r.lifecycle = s.cancel_pending ? Lifecycle::cancelled : s.lifecycle;
     r.priority = s.request.priority;
     r.tenant_weight = s.request.tenant_weight;
     r.normalized_service = s.normalized_service;
     r.completed_token_total = s.completed_token_total;
-    r.needs_recovery_full_prefill = s.in_flight;
+    r.needs_recovery_full_prefill = s.in_flight || s.recovered_work;
     r.vocab = s.request.vocab;
     r.numeric_mode = s.request.numeric_mode;
     r.latency_class = s.request.latency_class;
@@ -1365,6 +1369,8 @@ PersistedState PrefillScheduler::export_state() const {
 }
 
 Result<void> PrefillScheduler::persist(const std::string& path) const {
+  // One save at a time: a state taken earlier must not replace a later one.
+  std::lock_guard<std::mutex> saving(impl_->persist_mtx);
   const PersistedState st = export_state();
   FilePersistence fp;
   return fp.save(st, path);
@@ -1484,10 +1490,12 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
     s.current_generation = rec.current_generation;
     s.normalized_service = rec.normalized_service;
     s.admit_time = rec.arrival_ns - back;
-    s.queued_at = rec.next_chunk_token_start > 0 || rec.retries_used > 0 ? now : s.admit_time;
+    // Work that ran before has not waited since it was admitted.
+    s.queued_at = rec.next_chunk_token_start > 0 || rec.retries_used > 0 ||
+                  rec.needs_recovery_full_prefill ? now : s.admit_time;
     s.last_work_kind = rec.work_kind;
     s.retries_used = rec.retries_used;
-    s.recovered_work = false;
+    s.recovered_work = rec.needs_recovery_full_prefill;
     s.completed_uncached = 0;
     s.trace.clear();
     s.trace.push_back("recovered from persistence");

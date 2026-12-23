@@ -31,7 +31,8 @@ Result<WorkerDescriptor> dec_worker(ByteReader& r) {
   auto u64 = r.u64(); if (!u64) return Result<WorkerDescriptor>::err(u64.error()); wd.capacity_units = u64.value();
   auto did = r.strong<DeviceIdTag>(); if (!did) return Result<WorkerDescriptor>::err(did.error());
   s = r.str(); if (!s) return Result<WorkerDescriptor>::err(s.error());
-  if (!did.value().is_nil()) {
+  // The first CUDA device has the number 0, the nil id, and is known by its name.
+  if (!did.value().is_nil() || !s.value().empty()) {
     DeviceDescriptor d; d.id = did.value(); d.name = s.value(); d.backend = wd.backend; d.available = true;
     wd.devices.push_back(d);
   }
@@ -146,6 +147,16 @@ void enc_mres(ByteWriter& w, const MemberResult& r) {
   w.strong(r.epoch); w.strong(r.worker); w.strong(r.boot);
 }
 
+// A result carries the low eight bits of its failure code. No two codes share
+// them, so the code they stand for can be told.
+ErrorCode failure_code_of(std::uint8_t low) {
+  for (int high = 0; high <= static_cast<int>(ErrorCode::max_code); high += 256) {
+    const auto code = static_cast<ErrorCode>(high + low);
+    if (std::string(to_string(code)) != "unknown_error") return code;
+  }
+  return static_cast<ErrorCode>(low);
+}
+
 Result<MemberResult> dec_mres(ByteReader& r) {
   MemberResult m;
   auto v = r.strong<RequestIdTag>(); if (!v) return Result<MemberResult>::err(v.error()); m.request_id = v.value();
@@ -154,7 +165,7 @@ Result<MemberResult> dec_mres(ByteReader& r) {
   auto u8 = r.u8(); if (!u8) return Result<MemberResult>::err(u8.error()); m.outcome = static_cast<MemberOutcome>(u8.value());
   auto u64 = r.u64(); if (!u64) return Result<MemberResult>::err(u64.error()); m.tokens_completed = u64.value();
   u64 = r.u64(); if (!u64) return Result<MemberResult>::err(u64.error()); m.digest = u64.value();
-  u8 = r.u8(); if (!u8) return Result<MemberResult>::err(u8.error()); m.failure_code = static_cast<ErrorCode>(u8.value());
+  u8 = r.u8(); if (!u8) return Result<MemberResult>::err(u8.error()); m.failure_code = failure_code_of(u8.value());
   auto s = r.str(); if (!s) return Result<MemberResult>::err(s.error()); m.message = s.value();
   u64 = r.u64(); if (!u64) return Result<MemberResult>::err(u64.error()); m.next_token_start = u64.value();
   u8 = r.u8(); if (!u8) return Result<MemberResult>::err(u8.error()); m.requires_next_chunk = (u8.value() != 0);
@@ -194,7 +205,7 @@ void enc_stats(ByteWriter& w, const Stats& st) {
   w.i64(st.queue_latency_total_ns); w.i64(st.execution_latency_total_ns); w.u64(st.queue_latency_samples); w.u64(st.execution_latency_samples);
 }
 
-Stats dec_stats(ByteReader& r) {
+Result<Stats> dec_stats(ByteReader& r) {
   Stats st;
   auto u64 = r.u64(); if (u64) st.submitted = u64.value();
   u64 = r.u64(); if (u64) st.admitted = u64.value();
@@ -219,7 +230,9 @@ Stats dec_stats(ByteReader& r) {
   i = r.i64(); if (i) st.execution_latency_total_ns = i.value();
   u64 = r.u64(); if (u64) st.queue_latency_samples = u64.value();
   u64 = r.u64(); if (u64) st.execution_latency_samples = u64.value();
-  return st;
+  // Once a read runs past the end, so does the last one.
+  if (!u64) return Result<Stats>::err(u64.error());
+  return Result<Stats>::ok(std::move(st));
 }
 
 
@@ -283,9 +296,9 @@ Result<Message> decode_body(std::uint8_t version, MsgKind kind, const std::uint8
     case MsgKind::query_state: break;
     case MsgKind::state: { auto e = r.strong<EpochTag>(); if (!e) return fail(e.error()); m.epoch = e.value(); auto n = r.u64(); if (!n) return fail(n.error()); if (n.value() > (1ULL << 20)) return Result<Message>::err(ErrorCode::protocol_violation, "worker count unreasonable"); for (std::uint64_t i = 0; i < n.value(); ++i) { auto w = dec_worker(r); if (!w) return fail(w.error()); m.workers.push_back(w.value()); } break; }
     case MsgKind::query_explain: { auto id = r.strong<RequestIdTag>(); if (!id) return fail(id.error()); m.request_id = id.value(); break; }
-    case MsgKind::explain_resp: { auto id = r.strong<RequestIdTag>(); if (!id) return fail(id.error()); m.request_id = id.value(); auto at = r.strong<AttemptIdTag>(); if (!at) return fail(at.error()); m.attempt_id = at.value(); auto lc = r.u8(); if (!lc) return fail(lc.error()); m.lifecycle = static_cast<Lifecycle>(lc.value()); auto g = r.strong<GenerationTag>(); if (!g) return fail(g.error()); m.generation = g.value(); auto n = r.u64(); if (!n) return fail(n.error()); if (n.value() > (1ULL << 22)) return Result<Message>::err(ErrorCode::protocol_violation, "trace length unreasonable"); for (std::uint64_t i = 0; i < n.value(); ++i) { auto s = r.str(); if (!s) return fail(s.error()); m.explain.trace.push_back(s.value()); } break; }
+    case MsgKind::explain_resp: { auto id = r.strong<RequestIdTag>(); if (!id) return fail(id.error()); m.request_id = id.value(); auto at = r.strong<AttemptIdTag>(); if (!at) return fail(at.error()); m.attempt_id = at.value(); auto lc = r.u8(); if (!lc) return fail(lc.error()); m.lifecycle = static_cast<Lifecycle>(lc.value()); auto g = r.strong<GenerationTag>(); if (!g) return fail(g.error()); m.generation = g.value(); auto n = r.u64(); if (!n) return fail(n.error()); if (n.value() > (1ULL << 22)) return Result<Message>::err(ErrorCode::protocol_violation, "trace length unreasonable"); for (std::uint64_t i = 0; i < n.value(); ++i) { auto s = r.str(); if (!s) return fail(s.error()); m.explain.trace.push_back(s.value()); } m.explain.request_id = m.request_id; m.explain.attempt_id = m.attempt_id; m.explain.lifecycle = to_string(m.lifecycle); break; }
     case MsgKind::query_stats: break;
-    case MsgKind::stats_resp: m.stats = dec_stats(r); break;
+    case MsgKind::stats_resp: { auto st = dec_stats(r); if (!st) return fail(st.error()); m.stats = std::move(st.value()); break; }
     case MsgKind::dispatch: { auto g = dec_group(r); if (!g) return fail(g.error()); m.group = g.value(); auto n = r.u64(); if (!n) return fail(n.error()); if (n.value() > (1ULL << 28)) return Result<Message>::err(ErrorCode::protocol_violation, "member_tokens too large"); if (n.value() > r.remaining() / 4) return Result<Message>::err(ErrorCode::truncation, "member_tokens exceed frame"); m.member_tokens.resize(static_cast<std::size_t>(n.value())); for (auto& t : m.member_tokens) { auto x = r.u32(); if (!x) return fail(x.error()); t = x.value(); } auto n2 = r.u64(); if (!n2) return fail(n2.error()); if (n2.value() > (1ULL << 20)) return Result<Message>::err(ErrorCode::protocol_violation, "member offsets too large"); if (n2.value() > r.remaining() / 8) return Result<Message>::err(ErrorCode::truncation, "member offsets exceed frame"); m.member_token_offsets.resize(static_cast<std::size_t>(n2.value())); for (auto& o : m.member_token_offsets) { auto x = r.u64(); if (!x) return fail(x.error()); o = x.value(); } auto e = r.strong<EpochTag>(); if (!e) return fail(e.error()); m.epoch = e.value(); auto b = r.strong<WorkerBootIdTag>(); if (!b) return fail(b.error()); m.worker.boot_id = b.value(); break; }
     case MsgKind::completion: { auto n = r.u64(); if (!n) return fail(n.error()); if (n.value() > (1ULL << 22)) return Result<Message>::err(ErrorCode::protocol_violation, "completion count unreasonable"); for (std::uint64_t i = 0; i < n.value(); ++i) { auto mr = dec_mres(r); if (!mr) return fail(mr.error()); m.member_results.push_back(mr.value()); } break; }
     case MsgKind::shutdown: break;

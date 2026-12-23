@@ -278,6 +278,18 @@ TEST(work_goes_to_the_device_it_names) {
   CHECK(sch.lifecycle(RequestId(3)) == Lifecycle::completed);
 }
 
+TEST(a_group_stays_within_its_memory_limit) {
+  SchedulerConfig cfg;
+  cfg.max_memory_per_group = 3500;
+  PrefillScheduler sch(cfg, std::make_shared<ManualClock>());
+  for (std::uint64_t i = 1; i <= 3; ++i) CHECK(sch.submit(mk(i, 100)).is_ok());   // 1600 bytes each
+  const auto b = sch.run_cycle();
+  CHECK(b.is_ok() && b.value().groups.size() == 1);
+  if (!b || b.value().groups.size() != 1) return;
+  CHECK_EQ(b.value().groups[0].group.members.size(), 2u);
+  CHECK_EQ(b.value().groups[0].reserved_bytes, 3200u);
+}
+
 // ---------------------------------------------------------------------------
 // Recovery
 // ---------------------------------------------------------------------------
@@ -372,6 +384,66 @@ TEST(a_failed_save_keeps_the_previous_state) {
   PrefillScheduler next(SchedulerConfig(), std::make_shared<ManualClock>());
   CHECK(next.recover(kState).is_ok());
   CHECK_EQ(next.request_count(), saved ? 2u : 1u);
+}
+
+TEST(a_requested_cancel_survives_a_restart) {
+  StateFile cleanup;
+  PrefillScheduler sch(SchedulerConfig(), std::make_shared<ManualClock>());
+  CHECK(sch.submit(mk(1, 100)).is_ok());
+  CHECK_EQ(sch.run_cycle().value().groups.size(), 1u);
+  CHECK(sch.cancel(RequestId(1)).applied);
+  CHECK(sch.persist(kState).is_ok());
+  PrefillScheduler next(SchedulerConfig(), std::make_shared<ManualClock>());
+  CHECK(next.recover(kState).is_ok());
+  CHECK(next.lifecycle(RequestId(1)) == Lifecycle::cancelled);
+  CHECK(next.run_cycle().value().groups.empty());
+}
+
+TEST(a_restart_does_not_count_running_as_waiting) {
+  StateFile cleanup;
+  auto clock = std::make_shared<ManualClock>(1000);
+  PrefillScheduler sch(SchedulerConfig(), clock);
+  PrefillRequest r = mk(1, 100);
+  r.max_queue_delay = 500;
+  CHECK(sch.submit(r).is_ok());
+  CHECK_EQ(sch.run_cycle().value().groups.size(), 1u);
+  clock->adv(1000);
+  CHECK(sch.roll_epoch().is_ok());   // the chunk ran until now and is queued again
+  CHECK(sch.lifecycle(RequestId(1)) == Lifecycle::queued);
+  CHECK(sch.persist(kState).is_ok());
+  clock->adv(100);
+  PrefillScheduler next(SchedulerConfig(), clock);
+  CHECK(next.recover(kState).is_ok());
+  CHECK(next.persist(kState).is_ok());
+  PrefillScheduler after(SchedulerConfig(), clock);   // and once more
+  CHECK(after.recover(kState).is_ok());
+  CHECK_EQ(next.run_cycle().value().groups.size(), 1u);
+  CHECK_EQ(after.run_cycle().value().groups.size(), 1u);
+}
+
+TEST(an_older_state_never_replaces_a_newer_one) {
+  StateFile cleanup;
+  PrefillScheduler sch(SchedulerConfig(), std::make_shared<ManualClock>());
+  CHECK(sch.submit(mk(1, 10)).is_ok());
+  CHECK(sch.persist(kState).is_ok());
+  for (std::uint64_t id = 2; id <= 21; ++id) {
+    // A reader keeps two saves from replacing the file and then lets them go.
+    HANDLE h = CreateFileA(kState, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    bool first = false, second = false;
+    std::thread a([&] { first = sch.persist(kState).is_ok(); });
+    pause_ms(15 + static_cast<int>(id));
+    CHECK(sch.submit(mk(id, 10)).is_ok());
+    std::thread b([&] { second = sch.persist(kState).is_ok(); });
+    pause_ms(40);
+    CloseHandle(h);
+    a.join();
+    b.join();
+    CHECK(first && second);
+    PrefillScheduler next(SchedulerConfig(), std::make_shared<ManualClock>());
+    CHECK(next.recover(kState).is_ok());
+    CHECK_EQ(next.request_count(), static_cast<std::size_t>(id));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +558,111 @@ TEST(a_worker_state_out_of_range_is_refused) {
   CHECK(body.is_ok() && !decode_frame(body.value()).is_ok());
 }
 
+TEST(a_worker_that_connects_again_gets_its_work_back) {
+  Service sv;
+  Socket w = dial(sv.coord.port());
+  Message m;
+  CHECK(send_msg(w, registration(1, 100)) && recv_msg(w, m));
+  CHECK(sv.coord.scheduler().submit(mk(1, 100)).is_ok());
+  CHECK(recv_msg(w, m) && m.kind == MsgKind::dispatch);
+  // The same process, before the coordinator sees its first connection end.
+  Socket again = dial(sv.coord.port());
+  CHECK(send_msg(again, registration(1, 100)));
+  CHECK(recv_msg(again, m) && m.kind == MsgKind::worker_register_ack);
+  CHECK(recv_msg(again, m) && m.kind == MsgKind::dispatch);
+  CHECK(send_msg(again, completion_of(m, 1, WorkerBootId(100))));
+  CHECK(sv.reaches(1, Lifecycle::completed));
+}
+
+TEST(a_device_with_the_number_zero_gets_its_work) {
+  Service sv;
+  Message reg = registration(1, 100);
+  reg.worker.devices.push_back(DeviceDescriptor(DeviceId(0), "gpu-a", kBackendCpu, 0, 0, "", true));
+  Socket w = dial(sv.coord.port());
+  Message m;
+  CHECK(send_msg(w, reg) && recv_msg(w, m));
+  PrefillRequest r = mk(1, 100);
+  r.device_match = "gpu-a";
+  CHECK(sv.coord.scheduler().submit(r).is_ok());
+  CHECK(recv_msg(w, m) && m.kind == MsgKind::dispatch);
+}
+
+TEST(a_client_is_told_that_a_request_is_unknown) {
+  Service sv;
+  CHECK(sv.coord.scheduler().submit(mk(1, 100)).is_ok());
+  Client c("127.0.0.1", sv.coord.port());
+  CHECK(c.connect().is_ok());
+  const auto known = c.query_explain(RequestId(1));
+  CHECK(known.is_ok());
+  CHECK(known.value().explain.request_id == RequestId(1));
+  CHECK(known.value().explain.lifecycle == "queued");
+  const auto unknown = c.query_explain(RequestId(2));
+  CHECK(!unknown.is_ok() && unknown.error().code == ErrorCode::not_found);
+}
+
+TEST(truncated_statistics_are_refused) {
+  Message m;
+  m.kind = MsgKind::stats_resp;
+  m.stats.completed = 7;
+  auto body = encode_frame(m);
+  CHECK(body.is_ok());
+  const auto whole = decode_frame(body.value());
+  CHECK(whole.is_ok() && whole.value().stats.completed == 7);
+  body.value().resize(body.value().size() - 8);
+  const auto cut = decode_frame(body.value());
+  CHECK(!cut.is_ok() && cut.error().code == ErrorCode::truncation);
+}
+
+TEST(a_failure_code_survives_the_wire) {
+  for (const auto code : {ErrorCode::ok, ErrorCode::out_of_range, ErrorCode::memory_unavailable,
+                          ErrorCode::stale_generation, ErrorCode::executor_failure, ErrorCode::cuda_error,
+                          ErrorCode::io_failure, ErrorCode::already_dispatching}) {
+    Message m;
+    m.kind = MsgKind::completion;
+    m.member_results.emplace_back();
+    m.member_results[0].failure_code = code;
+    const auto body = encode_frame(m);
+    CHECK(body.is_ok());
+    const auto back = decode_frame(body.value());
+    CHECK(back.is_ok() && back.value().member_results.size() == 1);
+    if (back && back.value().member_results.size() == 1)
+      CHECK(back.value().member_results[0].failure_code == code);
+  }
+}
+
+TEST(a_dispatch_beyond_its_tokens_is_refused) {
+  Listener coordinator;
+  CHECK(coordinator.start().is_ok());
+  std::atomic<int> resolved{-1};
+  Worker w(WorkerId(1), "127.0.0.1", coordinator.port(), std::make_shared<FunctionExecutor>([&](const ExecutionGroup& g, const TokenResolver& tokens) {
+    const ExecutableMember& x = g.members[0];
+    resolved = tokens.resolve_tokens(x.request_id, x.attempt_id, x.generation, x.token_start, x.token_count).is_ok() ? 1 : 0;
+    return Result<ExecutorResult>::ok(ExecutorResult{});
+  }), kBackendCpu);
+  std::thread t([&] { (void)w.run(); });
+  auto accepted = coordinator.accept();
+  if (!accepted) give_up("the worker does not connect");
+  Socket s = std::move(accepted.value());
+  Message m, ack, d;
+  CHECK(recv_msg(s, m) && m.kind == MsgKind::worker_register);
+  ack.kind = MsgKind::worker_register_ack;
+  ack.epoch = Epoch(1);
+  CHECK(send_msg(s, ack));
+  ExecutableMember mem;
+  mem.request_id = RequestId(1);
+  mem.token_start = 1;
+  mem.token_count = ~0ULL;   // start + count is 0
+  d.kind = MsgKind::dispatch;
+  d.group.members.push_back(mem);
+  d.member_tokens = {1u, 2u};
+  d.member_token_offsets = {0u, 2u};
+  CHECK(send_msg(s, d));
+  CHECK(recv_msg(s, m) && m.kind == MsgKind::completion);
+  CHECK_EQ(resolved.load(), 0);
+  w.request_shutdown();
+  t.join();
+}
+
 TEST(a_port_has_one_coordinator) {
   Service sv;
   Coordinator second(SchedulerConfig(), std::make_shared<SteadyClock>(), sv.coord.port());
@@ -533,6 +710,23 @@ TEST(the_command_line_reports_failures) {
   CHECK(cli("cancel --request 7") != 0);
   CHECK(cli("submit --prompt 10 --tenant 5x") != 0);
   CHECK(cli("submit --prompt 10 --tenant 5") == 0);
+  std::remove("pf_recovery_out.txt");
+#endif
+}
+
+TEST(a_worker_names_a_backend_it_has) {
+#ifdef PFABRIC_EXE
+  Service sv;
+  const std::string cmd = "\"\"" + std::string(PFABRIC_EXE) + "\" worker --id 9 --backend cud --coord 127.0.0.1:" +
+                          std::to_string(sv.coord.port()) + " > pf_recovery_out.txt 2>&1\"";
+  std::atomic<bool> ended{false};
+  int rc = 0;
+  std::thread t([&] { rc = std::system(cmd.c_str()); ended = true; });
+  (void)wait_for([&] { return ended.load() || sv.coord.worker_count() > 0; });
+  CHECK_EQ(sv.coord.worker_count(), 0u);
+  sv.coord.shutdown();   // ends a worker that did start
+  t.join();
+  CHECK(rc != 0);
   std::remove("pf_recovery_out.txt");
 #endif
 }

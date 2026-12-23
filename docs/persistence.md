@@ -25,6 +25,7 @@ self-contained binary blob: `[magic u32][version u32][flags u32][payload_len u64
   conservatively (all active work is re-queued, not double-counted).
 - Requests recorded as in-flight at process death are reconciled: the in-flight chunk is re-run,
   completed chunks are preserved, and a new generation is assigned, so late completions are stale.
+  A request whose cancellation was waiting for its chunk to end is saved as cancelled.
 
 ## Determinism
 

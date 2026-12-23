@@ -643,6 +643,7 @@ TEST(group_larger_than_budget_dispatches_what_fits) {
   cfg.device_memory_bytes = 1ULL << 30;
   cfg.memory_headroom_bytes = 0;
   cfg.memory_headroom_fraction = 0.0;
+  cfg.max_memory_per_group = 2ULL << 30;
   PrefillScheduler sch(cfg, std::make_shared<ManualClock>());
   for (std::uint64_t id = 1; id <= 3; ++id) {
     PrefillRequest r = mk(id, 1, 100);
