@@ -7,8 +7,12 @@
 #include "prefillfabric/result.hpp"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef _WINSOCK_DEPRECATED_NO_WARNINGS
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 typedef SOCKET pf_socket_t;
@@ -45,6 +49,11 @@ class Socket {
   bool valid() const noexcept { return s_ != INVALID_SOCKET; }
   pf_socket_t native() const noexcept { return s_; }
   void close();
+  // Ends the connection for both sides. A receive or send that is blocked on
+  // another thread returns; the socket stays open until its owner closes it.
+  void interrupt() noexcept;
+  // A send that makes no progress for this long fails.
+  void set_send_timeout(int milliseconds) noexcept;
 
   // Reliable send of all bytes.
   Result<void> send_all(const std::uint8_t* data, std::size_t n);

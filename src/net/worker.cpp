@@ -35,12 +35,25 @@ Worker::Worker(WorkerId id, const std::string& host, std::uint16_t port,
       boot_id_(WorkerBootId(std::uint64_t(0x9E3779B97F4A7C15ULL ^
           static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count())))) {}
 
-void Worker::request_shutdown() { shutdown_.store(true); }
+void Worker::request_shutdown() {
+  std::lock_guard<std::mutex> lk(sock_mtx_);
+  shutdown_.store(true);
+  if (sock_) sock_->interrupt();
+}
 
 Result<void> Worker::run() {
   auto sock = Socket::connect(host_, port_);
   if (!sock) return Result<void>::err(sock.error());
-  Socket& s = sock.value();
+  const auto conn = std::make_shared<Socket>(std::move(sock.value()));
+  Socket& s = *conn;
+  {
+    std::lock_guard<std::mutex> lk(sock_mtx_);
+    if (shutdown_.load()) return Result<void>::ok();
+    sock_ = conn;
+  }
+  const auto stopped_or = [this](Result<void> failure) {
+    return shutdown_.load() ? Result<void>::ok() : failure;
+  };
 
   // Register.
   Message reg;
@@ -51,21 +64,22 @@ Result<void> Worker::run() {
   reg.worker.backend = backend_;
   reg.worker.state = WorkerState::ready;
   reg.worker.capacity_units = 1;
+  reg.worker.devices.push_back(ex_->device());
   auto rb = encode_frame(reg);
   if (!rb) return Result<void>::err(rb.error());
   auto r = s.send_frame(rb.value().data(), rb.value().size());
-  if (!r) return r;
+  if (!r) return stopped_or(r);
 
   // Read register ack.
   auto af = s.recv_frame();
-  if (!af) return Result<void>::err(af.error());
+  if (!af) return stopped_or(Result<void>::err(af.error()));
   auto ack = decode_frame(af.value());
   if (!ack) return Result<void>::err(ack.error());
   epoch_ = ack.value().epoch;
 
   while (!shutdown_.load()) {
     auto f = s.recv_frame();
-    if (!f) return Result<void>::err(ErrorCode::io_failure, "coordinator closed connection");
+    if (!f) return stopped_or(Result<void>::err(ErrorCode::io_failure, "coordinator closed connection"));
     auto msg = decode_frame(f.value());
     if (!msg) continue;
     const Message& m = msg.value();
@@ -79,35 +93,18 @@ Result<void> Worker::run() {
         const std::uint64_t begin = (i + 1 < offs.size()) ? offs[i] : 0;
         const std::uint64_t end = (i + 1 < offs.size()) ? offs[i + 1] : offs.empty() ? 0 : offs.back();
         if (i + 1 >= offs.size()) continue;
-        if (end > m.member_tokens.size()) continue;
+        if (begin > end || end > m.member_tokens.size()) continue;
         slice.data.assign(m.member_tokens.begin() + static_cast<std::ptrdiff_t>(begin),
                           m.member_tokens.begin() + static_cast<std::ptrdiff_t>(end));
         resolver.slices[mem.request_id] = std::move(slice);
       }
-      auto er = ex_->execute(m.group, resolver);
       Message comp;
       comp.kind = MsgKind::completion;
-      if (er) {
-        for (auto& mr : er.value().members) {
-          mr.epoch = m.epoch;
-          mr.worker = id_;
-          mr.boot = boot_id_;
-          comp.member_results.push_back(std::move(mr));
-        }
-      } else {
-        for (const auto& mem : m.group.members) {
-          MemberResult mr;
-          mr.request_id = mem.request_id;
-          mr.attempt_id = mem.attempt_id;
-          mr.generation = mem.generation;
-          mr.outcome = MemberOutcome::retryable_failure;
-          mr.failure_code = er.error().code;
-          mr.message = er.error().message;
-          mr.epoch = m.epoch;
-          mr.worker = id_;
-          mr.boot = boot_id_;
-          comp.member_results.push_back(std::move(mr));
-        }
+      comp.member_results = execute_members(*ex_, m.group, resolver);
+      for (auto& mr : comp.member_results) {
+        mr.epoch = m.epoch;
+        mr.worker = id_;
+        mr.boot = boot_id_;
       }
       auto cb = encode_frame(comp);
       if (cb) s.send_frame(cb.value().data(), cb.value().size());

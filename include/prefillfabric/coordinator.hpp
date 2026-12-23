@@ -34,11 +34,15 @@ class Coordinator {
   std::size_t worker_count() const;
 
  private:
+  struct Connection;
+
   void accept_loop();
-  void handle_connection(std::shared_ptr<Socket> sock);
+  void handle_connection(const std::shared_ptr<Connection>& conn);
+  void serve_worker(WorkerDescriptor wd, const std::shared_ptr<Connection>& conn);
+  void serve_client(const std::shared_ptr<Connection>& conn);
+  void drop_worker(WorkerId id, const std::shared_ptr<Connection>& conn);
   void schedule_loop();
-  bool dispatch_group(const DispatchedGroup& dg);
-  WorkerDescriptor worker_for(WorkerId id) const;
+  void dispatch_group(const DispatchedGroup& dg);
 
   SchedulerConfig cfg_;
   std::shared_ptr<Clock> clock_;
@@ -48,12 +52,10 @@ class Coordinator {
   std::thread accept_thread_;
   std::thread schedule_thread_;
   mutable std::mutex conn_mtx_;
-  std::map<WorkerId, std::shared_ptr<Socket>, std::less<WorkerId>> worker_socks_;
-  std::map<WorkerId, WorkerDescriptor, std::less<WorkerId>> workers_;
-  std::map<RequestId, std::vector<std::uint32_t>, std::less<RequestId>> tokens_;
+  std::map<WorkerId, std::shared_ptr<Connection>, std::less<WorkerId>> worker_socks_;
   // Connection handlers run detached and use this object. shutdown() unblocks
   // them and waits for the last one, so none outlives the coordinator.
-  std::vector<std::shared_ptr<Socket>> open_socks_;
+  std::vector<std::shared_ptr<Connection>> open_socks_;
   std::size_t active_handlers_ = 0;
   std::condition_variable handlers_cv_;
 };

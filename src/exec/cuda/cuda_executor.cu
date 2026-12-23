@@ -26,20 +26,51 @@ static std::uint64_t mix_id(std::uint64_t h, std::uint64_t v) noexcept {
   return h;
 }
 
+namespace {
+struct DeviceBuffer {
+  void* p = nullptr;
+  ~DeviceBuffer() { if (p) cudaFree(p); }
+};
+
+// Every call is checked: a kernel or copy that failed leaves the accumulator
+// at zero, which must not pass for a result.
+cudaError_t reduce_on_device(const std::uint32_t* tokens, std::uint64_t token_start, long n,
+                             unsigned long long& acc) {
+  const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(unsigned int);
+  DeviceBuffer d_tokens, d_acc;
+  cudaError_t e = cudaMalloc(&d_tokens.p, bytes);
+  if (e == cudaSuccess) e = cudaMalloc(&d_acc.p, sizeof(acc));
+  if (e == cudaSuccess) e = cudaMemset(d_acc.p, 0, sizeof(acc));
+  if (e == cudaSuccess) e = cudaMemcpy(d_tokens.p, tokens, bytes, cudaMemcpyHostToDevice);
+  if (e != cudaSuccess) return e;
+  const int blocks = static_cast<int>((n + 255) / 256);
+  ff_reduce_kernel<<<blocks, 256>>>(static_cast<const unsigned int*>(d_tokens.p),
+                                    static_cast<unsigned long long>(token_start), n,
+                                    static_cast<unsigned long long*>(d_acc.p));
+  e = cudaGetLastError();
+  if (e == cudaSuccess) e = cudaDeviceSynchronize();
+  if (e == cudaSuccess) e = cudaMemcpy(&acc, d_acc.p, sizeof(acc), cudaMemcpyDeviceToHost);
+  return e;
+}
+}  // namespace
+
 bool CudaExecutor::cuda_available() {
   int count = 0;
   return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }
 
 CudaExecutor::CudaExecutor() : device_index_(0) {
-  if (cuda_available()) { cudaSetDevice(0); cudaMemGetInfo(&baseline_avail_mem_, nullptr); }
+  if (cuda_available()) { cudaSetDevice(0); std::size_t free_b = 0, tot_b = 0; cudaMemGetInfo(&free_b, &tot_b); baseline_avail_mem_ = free_b; }
 }
 
 CudaExecutor::CudaExecutor(int device_index) : device_index_(device_index) {
-  if (cuda_available()) { cudaSetDevice(device_index); std::size_t free_b, tot_b; cudaMemGetInfo(&free_b, &tot_b); baseline_avail_mem_ = free_b; }
+  if (cuda_available()) { cudaSetDevice(device_index); std::size_t free_b = 0, tot_b = 0; cudaMemGetInfo(&free_b, &tot_b); baseline_avail_mem_ = free_b; }
 }
 
-bool CudaExecutor::available() const { return cuda_available(); }
+bool CudaExecutor::available() const {
+  int count = 0;
+  return cudaGetDeviceCount(&count) == cudaSuccess && device_index_ >= 0 && device_index_ < count;
+}
 
 Result<DeviceDescriptor> CudaExecutor::query_device(int device_index) {
   if (!cuda_available())
@@ -48,7 +79,7 @@ Result<DeviceDescriptor> CudaExecutor::query_device(int device_index) {
   auto e = cudaGetDeviceProperties(&prop, device_index);
   if (e != cudaSuccess)
     return Result<DeviceDescriptor>::err(ErrorCode::cuda_error, cudaGetErrorString(e));
-  std::size_t free_b, tot_b;
+  std::size_t free_b = 0, tot_b = 0;
   cudaMemGetInfo(&free_b, &tot_b);
   DeviceDescriptor d;
   d.id = DeviceId(static_cast<std::uint64_t>(device_index));
@@ -109,24 +140,18 @@ Result<ExecutorResult> CudaExecutor::execute(const ExecutionGroup& group,
     }
 
     const long n = static_cast<long>(m.token_count);
-    unsigned int* d_tokens = nullptr;
-    unsigned long long* d_acc = nullptr;
-    cudaError_t ce = cudaMalloc(&d_tokens, static_cast<std::size_t>(n) * sizeof(unsigned int));
-    if (ce != cudaSuccess) { mr.outcome = MemberOutcome::non_retryable_failure; mr.failure_code = ErrorCode::cuda_error; mr.message = cudaGetErrorString(ce); out.group_succeeded = false; out.members.push_back(std::move(mr)); continue; }
-    ce = cudaMalloc(&d_acc, sizeof(unsigned long long));
-    if (ce != cudaSuccess) { cudaFree(d_tokens); mr.outcome = MemberOutcome::non_retryable_failure; mr.failure_code = ErrorCode::cuda_error; mr.message = cudaGetErrorString(ce); out.group_succeeded = false; out.members.push_back(std::move(mr)); continue; }
-    cudaMemset(d_acc, 0, sizeof(unsigned long long));
-    ce = cudaMemcpy(d_tokens, tok.value(), static_cast<std::size_t>(n) * sizeof(unsigned int), cudaMemcpyHostToDevice);
-    if (ce != cudaSuccess) { cudaFree(d_tokens); cudaFree(d_acc); mr.outcome = MemberOutcome::non_retryable_failure; mr.failure_code = ErrorCode::cuda_error; mr.message = cudaGetErrorString(ce); out.group_succeeded = false; out.members.push_back(std::move(mr)); continue; }
-
-    const int blocks = static_cast<int>((n + 255) / 256);
-    ff_reduce_kernel<<<blocks, 256>>>(d_tokens, static_cast<unsigned long long>(m.token_start), n, d_acc);
-    ce = cudaGetLastError();
-    if (ce != cudaSuccess) { cudaFree(d_tokens); cudaFree(d_acc); mr.outcome = MemberOutcome::non_retryable_failure; mr.failure_code = ErrorCode::cuda_error; mr.message = cudaGetErrorString(ce); out.group_succeeded = false; out.members.push_back(std::move(mr)); continue; }
-    cudaDeviceSynchronize();
     unsigned long long acc = 0;
-    cudaMemcpy(&acc, d_acc, sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-    cudaFree(d_tokens); cudaFree(d_acc);
+    const cudaError_t ce = reduce_on_device(tok.value(), m.token_start, n, acc);
+    if (ce != cudaSuccess) {
+      // Device memory may be free again when the chunk is retried.
+      mr.outcome = ce == cudaErrorMemoryAllocation ? MemberOutcome::retryable_failure
+                                                   : MemberOutcome::non_retryable_failure;
+      mr.failure_code = ErrorCode::cuda_error;
+      mr.message = cudaGetErrorString(ce);
+      out.group_succeeded = false;
+      out.members.push_back(std::move(mr));
+      continue;
+    }
 
     // Host-computed digest to cross-verify against the CPU reference.
     std::uint64_t h = kFfM3 ^ m.request_id.value();

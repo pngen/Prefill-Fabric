@@ -9,8 +9,10 @@
 #include "prefillfabric/chunking.hpp"
 #include "prefillfabric/explain.hpp"
 #include "prefillfabric/network.hpp"
+#include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -43,16 +45,28 @@ static std::string arg(const std::vector<std::string>& args, const std::string& 
   return def;
 }
 
+// A number given on the command line. Anything else is refused: read as 0 it
+// would name another request, tenant or port.
+template <class T>
+static T number(const std::string& what, const std::string& text) {
+  T v{};
+  const char* end = text.data() + text.size();
+  const auto r = std::from_chars(text.data(), end, v);
+  if (r.ec != std::errc() || r.ptr != end)
+    throw std::invalid_argument(what + ": '" + text + "' is not a valid number");
+  return v;
+}
+
 // split "host:port".
 static void parse_hostport(const std::string& s, std::string& host, std::uint16_t& port) {
   const auto pos = s.rfind(':');
-  if (pos == std::string::npos) { host = s; port = 0; return; }
+  if (pos == std::string::npos) throw std::invalid_argument("--coord needs host:port");
   host = s.substr(0, pos);
-  port = static_cast<std::uint16_t>(std::atoi(s.c_str() + pos + 1));
+  port = number<std::uint16_t>("--coord", s.substr(pos + 1));
 }
 
 static int cmd_serve(const std::vector<std::string>& args) {
-  const std::uint16_t port = static_cast<std::uint16_t>(std::atoi(arg(args, "--port", "0").c_str()));
+  const std::uint16_t port = number<std::uint16_t>("--port", arg(args, "--port", "0"));
   SchedulerConfig cfg;
   cfg.device_memory_bytes = 8ULL << 30;
   auto clock = std::make_shared<SteadyClock>();
@@ -68,7 +82,7 @@ static int cmd_serve(const std::vector<std::string>& args) {
 static int cmd_worker(const std::vector<std::string>& args) {
   std::string host; std::uint16_t port;
   parse_hostport(arg(args, "--coord", "127.0.0.1:0"), host, port);
-  const WorkerId id(std::strtoull(arg(args, "--id", "1").c_str(), nullptr, 10));
+  const WorkerId id(number<std::uint64_t>("--id", arg(args, "--id", "1")));
   const std::string backend = arg(args, "--backend", "cpu");
   std::shared_ptr<Executor> ex;
   if (backend == "cuda") {
@@ -87,16 +101,16 @@ static PrefillRequest make_request(const std::vector<std::string>& args) {
   const std::uint64_t now = static_cast<std::uint64_t>(
       std::chrono::high_resolution_clock::now().time_since_epoch().count());
   r.request_id = RequestId(now & 0xFFFFFFFFFFFFULL);
-  r.tenant_id = TenantId(std::strtoull(arg(args, "--tenant", "1").c_str(), nullptr, 10));
+  r.tenant_id = TenantId(number<std::uint64_t>("--tenant", arg(args, "--tenant", "1")));
   r.model.name = arg(args, "--model", "model");
   r.model.revision = arg(args, "--revision", "1");
-  r.prompt_token_count = std::strtoull(arg(args, "--prompt", "1024").c_str(), nullptr, 10);
-  const std::uint64_t cached = std::strtoull(arg(args, "--cached", "0").c_str(), nullptr, 10);
+  r.prompt_token_count = number<std::uint64_t>("--prompt", arg(args, "--prompt", "1024"));
+  const std::uint64_t cached = number<std::uint64_t>("--cached", arg(args, "--cached", "0"));
   r.reusable_prefix.token_count = cached;
   r.reusable_prefix.validated = cached > 0;
-  r.priority = std::atoi(arg(args, "--priority", "0").c_str());
+  r.priority = number<int>("--priority", arg(args, "--priority", "0"));
   r.backend = arg(args, "--backend", kBackendAny);
-  r.max_retries = std::atoi(arg(args, "--max-retries", "2").c_str());
+  r.max_retries = number<int>("--max-retries", arg(args, "--max-retries", "2"));
   r.tenant_weight = 1.0;
   r.compute_estimate = r.prompt_token_count * 4;
   r.memory_estimate_bytes = r.prompt_token_count * 16;
@@ -135,12 +149,12 @@ static int cmd_cancel(const std::vector<std::string>& args) {
   parse_hostport(arg(args, "--coord", "127.0.0.1:0"), host, port);
   Client c(host, port);
   if (!c.connect()) return 1;
-  const RequestId req(std::strtoull(arg(args, "--request", "0").c_str(), nullptr, 10));
+  const RequestId req(number<std::uint64_t>("--request", arg(args, "--request", "0")));
   auto cr = c.cancel(req);
   if (!cr) { std::cerr << "cancel failed: " << cr.error().message << "\n"; return 1; }
   std::printf("cancel applied=%d terminal=%d code=%s\n", cr.value().applied ? 1 : 0,
               cr.value().was_terminal ? 1 : 0, to_string(cr.value().code));
-  return 0;
+  return cr.value().applied ? 0 : 1;
 }
 
 static int cmd_state(const std::vector<std::string>& args, const std::string& verb) {
@@ -179,7 +193,7 @@ static int cmd_explain(const std::vector<std::string>& args) {
   parse_hostport(arg(args, "--coord", "127.0.0.1:0"), host, port);
   Client c(host, port);
   if (!c.connect()) return 1;
-  const RequestId req(std::strtoull(arg(args, "--request", "0").c_str(), nullptr, 10));
+  const RequestId req(number<std::uint64_t>("--request", arg(args, "--request", "0")));
   auto ex = c.query_explain(req);
   if (!ex) { std::cerr << "explain failed: " << ex.error().message << "\n"; return 1; }
   const auto& m = ex.value();
@@ -201,8 +215,8 @@ static int cmd_recover(const std::vector<std::string>& args) {
 }
 
 static int cmd_benchmark(const std::vector<std::string>& args) {
-  const std::uint64_t count = std::strtoull(arg(args, "--count", "1000").c_str(), nullptr, 10);
-  const std::uint64_t prompt = std::strtoull(arg(args, "--prompt", "1024").c_str(), nullptr, 10);
+  const std::uint64_t count = number<std::uint64_t>("--count", arg(args, "--count", "1000"));
+  const std::uint64_t prompt = number<std::uint64_t>("--prompt", arg(args, "--prompt", "1024"));
   SchedulerConfig cfg;
   cfg.device_memory_bytes = 8ULL << 30;
   cfg.max_tokens_per_chunk = 512;
@@ -234,7 +248,7 @@ static int cmd_benchmark(const std::vector<std::string>& args) {
   return 0;
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
   net_init();
   if (argc < 2) return usage();
   std::vector<std::string> args(argv + 1, argv + argc);
@@ -253,3 +267,11 @@ int main(int argc, char** argv) {
   return usage();
 }
 
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+}

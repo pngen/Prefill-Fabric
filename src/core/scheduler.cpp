@@ -5,6 +5,7 @@
 #include "prefillfabric/frontend_math.hpp"
 #include <mutex>
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <unordered_map>
 #include <set>
@@ -61,6 +62,7 @@ struct PrefillScheduler::Impl {
     double normalized_service = 0.0;
     std::uint64_t aging_cycles = 0;
     Nanoseconds admit_time = 0;
+    Nanoseconds queued_at = 0;   // when the request last began to wait
     Nanoseconds first_dispatch_time = 0;
     std::uint64_t chunks_done = 0;
     bool cancel_pending = false;
@@ -87,6 +89,7 @@ struct PrefillScheduler::Impl {
   std::unordered_map<GroupId, Gs, HashStrongId> groups_;
   std::unordered_map<WorkerId, Ws, HashStrongId> workers_;
   std::map<TenantId, TenantService, std::less<TenantId>> tenants_;
+  std::deque<RequestId> finished_;   // requests that ended, oldest first
 
   explicit Impl(SchedulerConfig c, std::shared_ptr<Clock> cl)
       : cfg(c), clock(std::move(cl)), planner(std::make_unique<ChunkPlanner>(c)),
@@ -161,6 +164,17 @@ struct PrefillScheduler::Impl {
       ts.admitted_tokens = ts.admitted_tokens >= rem ? ts.admitted_tokens - rem : 0;
     }
     if (live_requests > 0) --live_requests;
+    token_resolver->forget(s.request.request_id);
+    finished_.push_back(s.request.request_id);
+  }
+
+  // Forgets the oldest requests that ended. Called at the start of an
+  // operation, when no reference into requests_ is held.
+  void prune_finished() {
+    while (finished_.size() > cfg.max_finished_requests) {
+      requests_.erase(finished_.front());
+      finished_.pop_front();
+    }
   }
 
   // Take a request out of the group it was dispatched in. The worker's unit is
@@ -204,6 +218,7 @@ struct PrefillScheduler::Impl {
     }
     s.recovered_work = true;
     s.lifecycle = Lifecycle::queued;
+    s.queued_at = now();
     note(s, trace_line);
   }
 
@@ -317,7 +332,20 @@ CompatibilityKey make_compat_key(const PrefillRequest& req, const SchedulerConfi
   k.policy_fingerprint = std::to_string(cfg.max_requests_per_group) + "|" +
                           std::to_string(cfg.max_tokens_per_group) + "|" +
                           std::to_string(cfg.max_memory_per_chunk);
+  // Work that names a device does not share a group with work that does not.
+  if (!req.device_match.empty()) k.policy_fingerprint += "|" + req.device_match;
   return k;
+}
+
+// Whether a worker has the device a request asks for.
+bool has_device(const WorkerDescriptor& w, const PrefillRequest& req) {
+  if (req.device.is_nil() && req.device_match.empty()) return true;
+  for (const auto& d : w.devices) {
+    if ((req.device.is_nil() || d.id == req.device) &&
+        (req.device_match.empty() || d.name == req.device_match))
+      return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -326,6 +354,7 @@ CompatibilityKey make_compat_key(const PrefillRequest& req, const SchedulerConfi
 Result<void> PrefillScheduler::submit_with_tokens(const PrefillRequest& req,
                                                   std::vector<std::uint32_t> tokens) {
   auto lk = impl_->lock();
+  impl_->prune_finished();
   const auto err = req.validate();
   if (err.code != ErrorCode::ok) return Result<void>::err(err.code, err.message);
 
@@ -382,6 +411,7 @@ Result<void> PrefillScheduler::submit_with_tokens(const PrefillRequest& req,
   s.attempt = impl_->alloc_attempt();
   s.lifecycle = Lifecycle::queued;
   s.admit_time = impl_->now();
+  s.queued_at = s.admit_time;
   s.plan = std::move(plan);
   s.next_chunk_index = 0;
   s.completed_uncached = 0;
@@ -406,6 +436,8 @@ Result<void> PrefillScheduler::submit_with_tokens(const PrefillRequest& req,
     impl_->stats.completed++;
     s.trace.push_back("fully-cached prompt; no prefill work remains");
     ts.completed_requests++;
+    impl_->token_resolver->forget(req.request_id);
+    impl_->finished_.push_back(req.request_id);
     impl_->events.record(impl_->now(), "submit", req.request_id, s.attempt, "complete-immediate");
     return Result<void>::ok();
   }
@@ -439,6 +471,7 @@ Result<void> PrefillScheduler::submit(const PrefillRequest& req) {
 
 Result<DispatchBatch> PrefillScheduler::run_cycle() {
   auto lk = impl_->lock();
+  impl_->prune_finished();
   const Nanoseconds now = impl_->now();
   DispatchBatch batch;
 
@@ -451,11 +484,11 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
       continue;
     bool exp = false;
     bool deadline_passed = false;
-    if (s.request.deadline && now > *s.request.deadline) {
+    if (impl_->cfg.drop_expired && s.request.deadline && now > *s.request.deadline) {
       exp = true;
       deadline_passed = true;
     } else if (!s.in_flight && s.request.max_queue_delay &&
-               (now - s.admit_time) > *s.request.max_queue_delay) {
+               (now - s.queued_at) > *s.request.max_queue_delay) {
       impl_->stats.queue_delay_exceeded++;
       exp = true;
     }
@@ -542,7 +575,8 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
     if (g.group.size() >= impl_->cfg.max_requests_per_group) {
       d.reasons.push_back({2, "max requests per group reached"}); return d;
     }
-    if (g.total_tokens + ch.token_count > impl_->cfg.max_tokens_per_group) {
+    if (g.total_tokens + ch.token_count >
+        std::min(impl_->cfg.max_tokens_per_group, impl_->cfg.max_prefill_budget_per_cycle)) {
       d.reasons.push_back({3, "max tokens per group exceeded"}); return d;
     }
     if (g.total_compute + ch.compute_estimate > impl_->cfg.max_compute_per_group) {
@@ -629,6 +663,12 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
   // ---- Reserve + assign workers + build batch ----
   for (auto& g : open) {
     if (g.group.members.empty()) continue;
+    if (batch.cycle_scheduled_tokens > 0 &&
+        batch.cycle_scheduled_tokens + g.group.total_token_count > impl_->cfg.max_prefill_budget_per_cycle) {
+      batch.notes.push_back("prefill budget of the cycle reached; deferred");
+      for (const auto rid : g.rids) impl_->note(impl_->requests_[rid], "deferred: cycle budget");
+      continue;
+    }
     // Build the group-id key for worker selection.
     std::string backend = g.group.backend;
     // Choose worker deterministically (lowest id).
@@ -639,7 +679,7 @@ Result<DispatchBatch> PrefillScheduler::run_cycle() {
       if (w.desc.state != WorkerState::ready && w.desc.state != WorkerState::registered) continue;
       if (w.busy_units >= w.desc.capacity_units) continue;
       const bool backend_match = (backend == kBackendAny) || (w.desc.backend == kBackendAny) || (w.desc.backend == backend);
-      if (!backend_match) continue;
+      if (!backend_match || !has_device(w.desc, impl_->requests_[g.rids[0]].request)) continue;
       if (!have || wk.first.value() < chosen.value()) { chosen = wk.first; have = true; }
     }
     if (!have) {
@@ -866,6 +906,7 @@ Result<void> PrefillScheduler::report_completion(const MemberResult& result) {
       s.completed_token_total = 0;
       s.current_generation = Generation(0);
       s.lifecycle = Lifecycle::queued;
+      s.queued_at = impl_->now();
       s.last_work_kind = WorkKind::retried;
       s.recovered_work = false;
       impl_->stats.retried++;
@@ -897,11 +938,13 @@ Result<void> PrefillScheduler::report_completion(const MemberResult& result) {
     if (s.next_chunk_index + 1 < s.plan.chunks.size()) {
       s.next_chunk_index++;
       s.lifecycle = Lifecycle::queued;
+      s.queued_at = impl_->now();
       impl_->note(s, "chunk complete; advancing to next chunk");
     } else {
       s.lifecycle = Lifecycle::completed;
       impl_->stats.completed++;
       ts.completed_requests++;
+      if (s.request.deadline && impl_->now() > *s.request.deadline) impl_->stats.deadline_missed++;
       impl_->close_request(s);
       s.trace.push_back("prefill completed");
       impl_->events.record(impl_->now(), "complete", s.request.request_id, s.attempt, "ok");
@@ -977,6 +1020,7 @@ Result<void> PrefillScheduler::force_retry(RequestId req) {
   s.completed_token_total = 0;
   s.current_generation = Generation(0);
   s.lifecycle = Lifecycle::queued;
+  s.queued_at = impl_->now();
   s.last_work_kind = WorkKind::retried;
   s.recovered_work = false;
   impl_->stats.retried++;
@@ -989,6 +1033,8 @@ Result<void> PrefillScheduler::register_worker(const WorkerDescriptor& w) {
   auto lk = impl_->lock();
   if (w.worker_id.is_nil())
     return Result<void>::err(ErrorCode::invalid_argument, "worker id is nil");
+  if (!is_valid(w.state))
+    return Result<void>::err(ErrorCode::invalid_argument, "worker state out of range");
   const auto known = impl_->workers_.find(w.worker_id);
   // A registration under the boot id the worker already has is the same
   // process, and what it was given stays valid. Any other registration is a
@@ -1084,6 +1130,11 @@ std::shared_ptr<Executor> PrefillScheduler::executor() const {
   return impl_->attached_executor;
 }
 
+std::shared_ptr<const std::vector<std::uint32_t>> PrefillScheduler::token_payload(RequestId req) const {
+  auto lk = impl_->lock();
+  return impl_->token_resolver->payload(req);
+}
+
 WorkerId PrefillScheduler::local_worker_id() const { return WorkerId(0); }
 
 std::vector<WorkerDescriptor> PrefillScheduler::workers() const {
@@ -1108,14 +1159,18 @@ Result<void> PrefillScheduler::drive_until_quiescent(std::size_t max_cycles) {
     if (batch.groups.empty()) break;
     for (auto& dg : batch.groups) {
       std::shared_ptr<Executor> ex;
-      std::shared_ptr<TokenResolver> tr;
+      // The payloads of this group only: the executor reads them without the
+      // lock, while other threads submit and requests end.
+      InMemoryTokenResolver tokens;
       Epoch e;
       WorkerBootId boot;
       {
         auto lk = impl_->lock();
         auto wit = impl_->workers_.find(dg.assigned_worker);
         if (wit != impl_->workers_.end()) ex = wit->second.local_exec;
-        tr = impl_->token_resolver;
+        for (const auto& m : dg.group.members) {
+          if (auto p = impl_->token_resolver->payload(m.request_id)) tokens.add(m.request_id, std::move(p));
+        }
         e = impl_->epoch;
         if (wit != impl_->workers_.end()) boot = wit->second.desc.boot_id;
       }
@@ -1136,31 +1191,12 @@ Result<void> PrefillScheduler::drive_until_quiescent(std::size_t max_cycles) {
         }
         continue;
       }
-      auto erres = ex->execute(dg.group, *tr);
-      if (!erres) {
-        for (const auto& m : dg.group.members) {
-          MemberResult mr;
-          mr.request_id = m.request_id;
-          mr.attempt_id = m.attempt_id;
-          mr.generation = m.generation;
-          mr.outcome = MemberOutcome::retryable_failure;
-          mr.failure_code = erres.error().code;
-          mr.message = erres.error().message;
-          mr.epoch = e;
-          mr.worker = dg.assigned_worker;
-          mr.boot = boot;
-          auto rr = report_completion(mr);
-          (void)rr;
-        }
-      } else {
-        auto& er = erres.value();
-        for (auto& mr : er.members) {
-          mr.epoch = e;
-          mr.worker = dg.assigned_worker;
-          mr.boot = boot;
-          auto rr = report_completion(mr);
-          (void)rr;
-        }
+      for (auto& mr : execute_members(*ex, dg.group, tokens)) {
+        mr.epoch = e;
+        mr.worker = dg.assigned_worker;
+        mr.boot = boot;
+        auto rr = report_completion(mr);
+        (void)rr;
       }
     }
   }
@@ -1260,6 +1296,7 @@ PersistedState PrefillScheduler::export_state() const {
   st.next_generation_value = impl_->next_generation_value;
   st.next_attempt_value = impl_->next_attempt_value;
   st.was_clean_shutdown = (impl_->groups_.empty());
+  st.saved_at_ns = impl_->now();
   for (const auto& kv : impl_->requests_) {
     const auto& s = kv.second;
     PersistedRequestRecord r;
@@ -1298,6 +1335,8 @@ PersistedState PrefillScheduler::export_state() const {
     r.compute_estimate = s.request.compute_estimate;
     r.max_retries = s.request.max_retries;
     r.retries_used = s.retries_used;
+    r.device_match = s.request.device_match;
+    if (const auto p = impl_->token_resolver->payload(kv.first)) r.tokens = *p;
     st.requests.push_back(std::move(r));
   }
   for (const auto& kv : impl_->workers_) {
@@ -1359,6 +1398,8 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
       return corrupt("request record with an enumeration out of range");
     if (rec.max_retries < 0 || rec.retries_used < 0)
       return corrupt("request record with a negative retry count");
+    if (!rec.tokens.empty() && rec.tokens.size() != rec.prompt_token_count)
+      return corrupt("request record with a token payload that does not match the prompt");
     if (!std::isfinite(rec.tenant_weight) || rec.tenant_weight <= 0.0 ||
         !std::isfinite(rec.normalized_service) || rec.normalized_service < 0.0)
       return corrupt("request record with an invalid weight or service value");
@@ -1387,14 +1428,22 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
 
   impl_->epoch = st.epoch;
   // An identifier handed out after recovery must not repeat one a recovered
-  // request already carries, whatever the persisted counters say.
+  // request already carries, nor one the earlier process handed out after it
+  // saved this state: a late completion of that work would be accepted.
+  constexpr std::uint64_t kHandedOutSince = 1ULL << 32;
   impl_->next_generation_value = std::max({impl_->next_generation_value, st.next_generation_value,
-                                           max_generation + 1});
+                                           max_generation + 1}) + kHandedOutSince;
   impl_->next_attempt_value = std::max({impl_->next_attempt_value, st.next_attempt_value,
-                                        max_attempt + 1});
+                                        max_attempt + 1}) + kHandedOutSince;
+  // A clock behind the one of the snapshot started over with the machine. The
+  // times are moved with it, so that waits and deadlines keep their length.
+  const Nanoseconds now = impl_->now();
+  const std::int64_t back = st.saved_at_ns > now ? st.saved_at_ns - now : 0;
+  auto payloads = std::make_shared<InMemoryTokenResolver>();
   impl_->requests_.clear();
   impl_->groups_.clear();
   impl_->tenants_.clear();
+  impl_->finished_.clear();
   impl_->live_requests = 0;
 
   for (const auto& rec : st.requests) {
@@ -1412,8 +1461,8 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
     r.latency_class = rec.latency_class;
     r.priority = rec.priority;
     r.tenant_weight = rec.tenant_weight;
-    r.arrival_time = rec.arrival_ns;
-    if (rec.has_deadline) r.deadline = Nanoseconds(rec.deadline_ns);
+    r.arrival_time = rec.arrival_ns - back;
+    if (rec.has_deadline) r.deadline = Nanoseconds(rec.deadline_ns - back);
     if (rec.has_queue_delay) r.max_queue_delay = Nanoseconds(rec.max_queue_delay_ns);
     // The estimates shape the chunk plan and the reservations, the backend,
     // device and layout decide where the work may run, and the retry counts
@@ -1424,6 +1473,7 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
     r.memory_estimate_bytes = rec.memory_estimate_bytes;
     r.compute_estimate = rec.compute_estimate;
     r.max_retries = rec.max_retries;
+    r.device_match = rec.device_match;
 
     auto& s = impl_->requests_[rec.request_id];
     s.request = r;
@@ -1433,7 +1483,8 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
     s.completed_token_total = rec.completed_token_total;
     s.current_generation = rec.current_generation;
     s.normalized_service = rec.normalized_service;
-    s.admit_time = rec.arrival_ns;
+    s.admit_time = rec.arrival_ns - back;
+    s.queued_at = rec.next_chunk_token_start > 0 || rec.retries_used > 0 ? now : s.admit_time;
     s.last_work_kind = rec.work_kind;
     s.retries_used = rec.retries_used;
     s.recovered_work = false;
@@ -1461,6 +1512,7 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
       s.in_flight = false;
       s.current_generation = Generation(0);
       s.recovered_work = was_in_flight;
+      if (was_in_flight) s.queued_at = now;
       s.trace.push_back(was_in_flight
                             ? "reconciled in-flight-at-death work conservatively (redo chunk)"
                             : "re-queued unfinished work on recovery");
@@ -1472,20 +1524,30 @@ Result<void> PrefillScheduler::import_state(const PersistedState& st) {
       ts.outstanding++;
       ts.admitted_tokens += rem;
       impl_->live_requests++;
+      // A snapshot of an earlier format has no payload; this process may.
+      auto p = rec.tokens.empty() ? impl_->token_resolver->payload(rec.request_id)
+                                  : std::make_shared<const std::vector<std::uint32_t>>(rec.tokens);
+      if (p) payloads->add(rec.request_id, std::move(p));
+    } else {
+      impl_->finished_.push_back(rec.request_id);
     }
   }
+  impl_->token_resolver = std::move(payloads);
 
   for (const auto& rec : st.workers) {
     // The local in-process worker belongs to this process. What an earlier
     // process recorded for it must not detach the executor attached here.
     if (rec.worker_id.is_nil()) continue;
+    // What a worker told this process is newer than what the snapshot says.
+    if (impl_->workers_.find(rec.worker_id) != impl_->workers_.end()) continue;
     auto& ws = impl_->workers_[rec.worker_id];
     ws.desc.worker_id = rec.worker_id;
     ws.desc.boot_id = rec.boot_id;
     ws.desc.host = rec.host;
     ws.desc.port = rec.port;
     ws.desc.backend = rec.backend;
-    ws.desc.state = rec.state;
+    // Nobody has heard from it since. It takes work once it registers again.
+    ws.desc.state = rec.state == WorkerState::retired ? WorkerState::retired : WorkerState::lost;
     ws.desc.capacity_units = rec.capacity_units;
     ws.busy_units = 0;
     ws.local_exec.reset();

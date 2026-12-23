@@ -14,7 +14,7 @@ struct SchedulerConfig {
   std::uint64_t max_tokens_per_chunk = 4096;
   std::uint64_t max_work_per_chunk = 1ULL << 40;
   std::uint64_t max_memory_per_chunk = 512ULL << 20;
-  std::uint64_t max_prefill_budget_per_cycle = 1ULL << 40;
+  std::uint64_t max_prefill_budget_per_cycle = 1ULL << 40;   // tokens dispatched per cycle
   bool preemption_enabled = true;
 
   // ---- Group formation ----
@@ -37,6 +37,9 @@ struct SchedulerConfig {
   std::uint64_t per_tenant_outstanding_limit = 10000;
   std::uint64_t per_tenant_admitted_token_limit = 1ULL << 34;
   std::uint64_t max_queued_requests = 100000;
+  // Requests that ended stay known (explain, lifecycle, duplicate ids) until
+  // this many ended after them.
+  std::uint64_t max_finished_requests = 100000;
   bool reject_on_memory_pressure = true;
 
   // ---- Fairness ----
@@ -46,7 +49,7 @@ struct SchedulerConfig {
 
   // ---- Deadline / latency ----
   Nanoseconds deadline_slack_ns = 1000000;
-  bool drop_expired = true;
+  bool drop_expired = true;   // false: a request past its deadline still runs
 
   // ---- Retry ----
   int default_max_retries = 2;

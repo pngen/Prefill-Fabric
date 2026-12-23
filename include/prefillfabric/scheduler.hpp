@@ -103,6 +103,9 @@ class PrefillScheduler {
   // ---- Executor wiring (in-process) ----
   void attach_executor(std::shared_ptr<Executor> ex, const std::string& backend = kBackendCpu);
   std::shared_ptr<Executor> executor() const;
+  // Token payload of an unfinished request, for whoever dispatches its work.
+  // Null once the request has ended.
+  std::shared_ptr<const std::vector<std::uint32_t>> token_payload(RequestId req) const;
 
   // In-process convenience: run cycles, execute on the attached executor, and
   // report completions until no further dispatchable work remains.

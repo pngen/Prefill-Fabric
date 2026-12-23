@@ -7,6 +7,7 @@
 #include <vector>
 #include <functional>
 #include <array>
+#include <exception>
 #include <memory>
 #include <unordered_map>
 #include "prefillfabric/types.hpp"
@@ -129,23 +130,34 @@ class InMemoryTokenResolver : public TokenResolver {
     const auto n = req.prompt_token_count;
     if (tokens.size() != n)
       return Result<void>::err(ErrorCode::invalid_argument, "token buffer length != prompt_token_count");
-    tokens_[req.request_id] = std::move(tokens);
+    tokens_[req.request_id] = std::make_shared<const std::vector<std::uint32_t>>(std::move(tokens));
     return Result<void>::ok();
+  }
+  void add(RequestId r, std::shared_ptr<const std::vector<std::uint32_t>> tokens) {
+    tokens_[r] = std::move(tokens);
+  }
+  void forget(RequestId r) { tokens_.erase(r); }
+
+  // The payload of a request, which stays valid for whoever holds it. Null
+  // when none is registered.
+  std::shared_ptr<const std::vector<std::uint32_t>> payload(RequestId r) const {
+    const auto it = tokens_.find(r);
+    return it == tokens_.end() ? nullptr : it->second;
   }
 
   Result<const std::uint32_t*> resolve_tokens(RequestId r, AttemptId, Generation,
                                                std::uint64_t offset,
                                                std::uint64_t count) const override {
     const auto it = tokens_.find(r);
-    if (it == tokens_.end() || it->second.size() < offset + count)
+    if (it == tokens_.end() || it->second->size() < offset + count)
       return Result<const std::uint32_t*>::err(ErrorCode::unknown_request, "no token data for request");
-    return Result<const std::uint32_t*>::ok(it->second.data() + static_cast<std::size_t>(offset));
+    return Result<const std::uint32_t*>::ok(it->second->data() + static_cast<std::size_t>(offset));
   }
 
   bool contains(RequestId r) const noexcept { return tokens_.find(r) != tokens_.end(); }
 
  private:
-  std::unordered_map<RequestId, std::vector<std::uint32_t>, HashStrongId> tokens_;
+  std::unordered_map<RequestId, std::shared_ptr<const std::vector<std::uint32_t>>, HashStrongId> tokens_;
 };
 
 // VENDOR-NEUTRAL executor contract. CUDA is one concrete backend behind this
@@ -165,6 +177,40 @@ class Executor {
   virtual DeviceDescriptor device() const = 0;
   virtual std::string backend() const = 0;
 };
+
+// Executes a group and returns a result for every member. An executor that
+// fails, throws or leaves a member out must not leave work in flight for good,
+// so those members get a retryable failure.
+inline std::vector<MemberResult> execute_members(Executor& ex, const ExecutionGroup& group,
+                                                 const TokenResolver& tokens) {
+  std::vector<MemberResult> results;
+  ErrorInfo failure(ErrorCode::executor_failure, "the executor returned no result for this member");
+  try {
+    auto er = ex.execute(group, tokens);
+    if (er) results = std::move(er.value().members);
+    else failure = er.error();
+  } catch (const std::exception& e) {
+    failure = ErrorInfo(ErrorCode::executor_failure, std::string("the executor failed: ") + e.what());
+  } catch (...) {
+    failure = ErrorInfo(ErrorCode::executor_failure, "the executor failed");
+  }
+  const std::size_t returned = results.size();
+  for (const auto& m : group.members) {
+    bool found = false;
+    for (std::size_t i = 0; i < returned && !found; ++i)
+      found = results[i].request_id == m.request_id && results[i].generation == m.generation;
+    if (found) continue;
+    MemberResult mr;
+    mr.request_id = m.request_id;
+    mr.attempt_id = m.attempt_id;
+    mr.generation = m.generation;
+    mr.outcome = MemberOutcome::retryable_failure;
+    mr.failure_code = failure.code;
+    mr.message = failure.message;
+    results.push_back(std::move(mr));
+  }
+  return results;
+}
 
 // A factory used to construct the vendor-neutral executable frontend.
 class ExecutorFactory {

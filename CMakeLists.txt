@@ -37,10 +37,19 @@ endif()
 
 # ---- CUDA auto-detect ----
 if(PREFILLFABRIC_ENABLE_CUDA)
-  find_package(CUDAToolkit 12.0 QUIET)
+  # The compiler decides which toolkit is used: looked up first, the toolkit
+  # could be another version than the compiler's.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES ${PREFILLFABRIC_CUDA_ARCH})
+  endif()
+  include(CheckLanguage)
+  check_language(CUDA)
+  if(CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    find_package(CUDAToolkit 12.0 QUIET)
+  endif()
   if(CUDAToolkit_FOUND)
     set(PREFILLFABRIC_HAS_CUDA TRUE)
-    enable_language(CUDA)
     message(STATUS "PrefillFabric: CUDA toolkit ${CUDAToolkit_VERSION} detected")
   else()
     set(PREFILLFABRIC_HAS_CUDA FALSE)
@@ -57,7 +66,6 @@ if(PREFILLFABRIC_HAS_CUDA)
   else()
     message(STATUS "PrefillFabric: CUDA architecture = ${PREFILLFABRIC_CUDA_ARCH}")
   endif()
-  set(CMAKE_CUDA_ARCHITECTURES ${PREFILLFABRIC_CUDA_ARCH})
 endif()
 
 # ---- Core library sources ----
@@ -89,6 +97,9 @@ if(PREFILLFABRIC_HAS_CUDA AND PREFILLFABRIC_CUDA_SOURCES)
   else()
     set(FF_CUDA_GENCODE "--generate-code=arch=compute_${PREFILLFABRIC_CUDA_ARCH},code=[compute_${PREFILLFABRIC_CUDA_ARCH},sm_${PREFILLFABRIC_CUDA_ARCH}]")
   endif()
+  file(GLOB FF_CUDA_HEADERS CONFIGURE_DEPENDS
+       "${CMAKE_CURRENT_SOURCE_DIR}/include/prefillfabric/*.hpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/include/prefillfabric/exec/*.hpp")
   add_custom_command(
     OUTPUT ${FF_CUDA_OBJ}
     COMMAND ${CMAKE_CUDA_COMPILER} -forward-unknown-to-host-compiler
@@ -96,12 +107,12 @@ if(PREFILLFABRIC_HAS_CUDA AND PREFILLFABRIC_CUDA_SOURCES)
             -std=c++20
             ${FF_CUDA_GENCODE}
             -Xcompiler=/EHsc
-            -Xcompiler=$<$<CONFIG:Debug>:/MDd>$<$<CONFIG:Release>:/MD>
+            -Xcompiler=$<IF:$<CONFIG:Debug>,/MDd,/MD>
             -Xcompiler=/W4
             -Xcompiler=/WX
             -c ${CMAKE_CURRENT_SOURCE_DIR}/src/exec/cuda/cuda_executor.cu
             -o ${FF_CUDA_OBJ}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/exec/cuda/cuda_executor.cu
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/exec/cuda/cuda_executor.cu ${FF_CUDA_HEADERS}
     COMMENT "Compiling CUDA executor (nvcc)")
   add_custom_target(prefillfabric_cuda_obj DEPENDS ${FF_CUDA_OBJ})
   add_dependencies(PrefillFabric prefillfabric_cuda_obj)
@@ -115,6 +126,8 @@ target_include_directories(PrefillFabric PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_include_directories(PrefillFabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The public headers need C++20 in the consumer as well.
+target_compile_features(PrefillFabric PUBLIC cxx_std_20)
 
 set_target_properties(PrefillFabric PROPERTIES
     VERSION 1.0.0

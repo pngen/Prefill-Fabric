@@ -1,9 +1,11 @@
 // Prefill Fabric - worker (distributed execution).
 // Copyright (c) 2026 Summon Software Labs. Apache-2.0.
 #pragma once
+#include <atomic>
 #include <cstdint>
-#include <string>
 #include <memory>
+#include <mutex>
+#include <string>
 #include "prefillfabric/executor.hpp"
 #include "prefillfabric/network.hpp"
 #include "prefillfabric/protocol.hpp"
@@ -20,7 +22,7 @@ class Worker {
 
   WorkerBootId boot_id() const { return boot_id_; }
   Result<void> run();       // blocks until shutdown
-  void request_shutdown();  // thread-safe signal
+  void request_shutdown();  // thread-safe; ends run(), also while it waits for work
 
  private:
   WorkerId id_;
@@ -31,6 +33,8 @@ class Worker {
   WorkerBootId boot_id_;
   Epoch epoch_;
   std::atomic<bool> shutdown_{false};
+  std::mutex sock_mtx_;
+  std::shared_ptr<Socket> sock_;   // the connection run() is using
 };
 
 }  // namespace prefillfabric

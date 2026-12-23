@@ -1,6 +1,10 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+# A build with the CUDA backend links the CUDA runtime.
+if(@PREFILLFABRIC_HAS_CUDA@)
+  find_dependency(CUDAToolkit 12.0)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/PrefillFabricTargets.cmake")
 

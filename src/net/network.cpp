@@ -40,6 +40,29 @@ void Socket::close() {
   }
 }
 
+void Socket::interrupt() noexcept {
+  if (s_ == INVALID_SOCKET) return;
+#ifdef _WIN32
+  // Shutting the socket down fails every later call; one that is already
+  // blocked is not woken by it and has to be cancelled.
+  ::shutdown(s_, SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(s_), nullptr);
+#else
+  ::shutdown(s_, SHUT_RDWR);
+#endif
+}
+
+void Socket::set_send_timeout(int milliseconds) noexcept {
+#ifdef _WIN32
+  const DWORD t = static_cast<DWORD>(milliseconds);
+#else
+  timeval t{};
+  t.tv_sec = milliseconds / 1000;
+  t.tv_usec = (milliseconds % 1000) * 1000;
+#endif
+  ::setsockopt(s_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
+}
+
 Result<void> Socket::send_all(const std::uint8_t* data, std::size_t n) {
   std::size_t off = 0;
   while (off < n) {
@@ -132,7 +155,12 @@ Result<void> Listener::start() {
   if (s == INVALID_SOCKET)
     return Result<void>::err(ErrorCode::io_failure, "socket() failed");
   const int opt = 1;
+#ifdef _WIN32
+  // On Windows SO_REUSEADDR lets a second process take the port over.
+  ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
   ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
   sockaddr_in addr;
   std::memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;

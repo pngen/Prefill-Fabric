@@ -2,14 +2,58 @@
 // Copyright (c) 2026 Summon Software Labs. Apache-2.0.
 #include "prefillfabric/persistence.hpp"
 #include "prefillfabric/compatibility.hpp"
-#include <fstream>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace prefillfabric {
 
 namespace {
 
 void write_string_field(ByteWriter& w, const std::string& s) { w.str(s); }
+
+// What a snapshot may hold, for the writer and the reader.
+constexpr std::uint64_t kMaxRequests = 1ULL << 24;
+constexpr std::uint64_t kMaxWorkers = 1ULL << 20;
+constexpr std::uint64_t kMaxTenants = 1ULL << 20;
+
+// Writes the bytes to disk under a new name.
+bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+  ok = ok && _commit(_fileno(f)) == 0;
+#else
+  ok = ok && ::fsync(::fileno(f)) == 0;
+#endif
+  return std::fclose(f) == 0 && ok;
+}
+
+bool replace_file(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+  // Another process may have the file open for a moment (a reader, a scanner).
+  for (int tries = 0;; ++tries) {
+    if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    const DWORD e = GetLastError();
+    if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) || tries >= 100)
+      return false;
+    Sleep(20);
+  }
+#else
+  return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
 
 void write_req(ByteWriter& w, const PersistedRequestRecord& r) {
   w.strong(r.request_id);
@@ -50,6 +94,10 @@ void write_req(ByteWriter& w, const PersistedRequestRecord& r) {
   w.u64(r.compute_estimate);
   w.u32(static_cast<std::uint32_t>(r.max_retries));
   w.u32(static_cast<std::uint32_t>(r.retries_used));
+  // Format version 3.
+  w.str(r.device_match);
+  w.u64(r.tokens.size());
+  for (const auto t : r.tokens) w.u32(t);
 }
 
 Result<PersistedRequestRecord> read_req(ByteReader& r, std::uint32_t version) {
@@ -93,6 +141,13 @@ Result<PersistedRequestRecord> read_req(ByteReader& r, std::uint32_t version) {
       u64 = r.u64(); if (!u64) return Result<void>::err(u64.error()); rec.compute_estimate = u64.value();
       u32 = r.u32(); if (!u32) return Result<void>::err(u32.error()); rec.max_retries = static_cast<int>(u32.value());
       u32 = r.u32(); if (!u32) return Result<void>::err(u32.error()); rec.retries_used = static_cast<int>(u32.value());
+    }
+    if (version >= 3) {
+      s = r.str(); if (!s) return Result<void>::err(s.error()); rec.device_match = s.value();
+      u64 = r.u64(); if (!u64) return Result<void>::err(u64.error());
+      if (u64.value() > r.remaining() / 4) return Result<void>::err(ErrorCode::truncation, "token payload exceeds the blob");
+      rec.tokens.resize(static_cast<std::size_t>(u64.value()));
+      for (auto& t : rec.tokens) { u32 = r.u32(); if (!u32) return Result<void>::err(u32.error()); t = u32.value(); }
     }
     return Result<void>::ok();
   };
@@ -148,6 +203,10 @@ Result<PersistedTenantRecord> read_tenant(ByteReader& r) {
 }  // namespace
 
 Result<std::vector<std::uint8_t>> serialize_state(const PersistedState& state) {
+  if (state.requests.size() > kMaxRequests || state.workers.size() > kMaxWorkers ||
+      state.tenants.size() > kMaxTenants)
+    return Result<std::vector<std::uint8_t>>::err(ErrorCode::capacity_exceeded,
+                                                  "more records than a snapshot can hold");
   ByteWriter payload;
   payload.strong(state.epoch);
   payload.u64(state.next_generation_value);
@@ -159,6 +218,7 @@ Result<std::vector<std::uint8_t>> serialize_state(const PersistedState& state) {
   for (const auto& w : state.workers) write_worker(payload, w);
   payload.u64(static_cast<std::uint64_t>(state.tenants.size()));
   for (const auto& t : state.tenants) write_tenant(payload, t);
+  payload.i64(state.saved_at_ns);
 
   const auto& pl = payload.bytes();
   std::uint64_t checksum = 1469598103934665603ULL;
@@ -210,22 +270,25 @@ Result<PersistedState> deserialize_state(const std::vector<std::uint8_t>& blob) 
   auto u8 = pr.u8(); if (!u8) return Result<PersistedState>::err(u8.error()); s.was_clean_shutdown = u8.value() != 0;
 
   auto nreq = pr.u64(); if (!nreq) return Result<PersistedState>::err(nreq.error());
-  if (nreq.value() > (1ULL << 24)) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable request count");
+  if (nreq.value() > kMaxRequests) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable request count");
   for (std::uint64_t i = 0; i < nreq.value(); ++i) {
     auto rec = read_req(pr, version.value()); if (!rec) return Result<PersistedState>::err(rec.error());
     s.requests.push_back(std::move(rec.value()));
   }
   auto nwk = pr.u64(); if (!nwk) return Result<PersistedState>::err(nwk.error());
-  if (nwk.value() > (1ULL << 20)) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable worker count");
+  if (nwk.value() > kMaxWorkers) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable worker count");
   for (std::uint64_t i = 0; i < nwk.value(); ++i) {
     auto rec = read_worker(pr); if (!rec) return Result<PersistedState>::err(rec.error());
     s.workers.push_back(std::move(rec.value()));
   }
   auto ntenant = pr.u64(); if (!ntenant) return Result<PersistedState>::err(ntenant.error());
-  if (ntenant.value() > (1ULL << 20)) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable tenant count");
+  if (ntenant.value() > kMaxTenants) return Result<PersistedState>::err(ErrorCode::corrupt_state, "unreasonable tenant count");
   for (std::uint64_t i = 0; i < ntenant.value(); ++i) {
     auto rec = read_tenant(pr); if (!rec) return Result<PersistedState>::err(rec.error());
     s.tenants.push_back(std::move(rec.value()));
+  }
+  if (version.value() >= 3) {
+    auto at = pr.i64(); if (!at) return Result<PersistedState>::err(at.error()); s.saved_at_ns = at.value();
   }
   if (pr.remaining() != 0)
     return Result<PersistedState>::err(ErrorCode::corrupt_state, "trailing bytes in payload");
@@ -239,6 +302,8 @@ Result<PersistedState> deserialize_state(const std::vector<std::uint8_t>& blob) 
       return Result<PersistedState>::err(ErrorCode::corrupt_state, "enumeration out of range in record");
     if (rec.max_retries < 0 || rec.retries_used < 0)
       return Result<PersistedState>::err(ErrorCode::corrupt_state, "negative retry count in record");
+    if (!rec.tokens.empty() && rec.tokens.size() != rec.prompt_token_count)
+      return Result<PersistedState>::err(ErrorCode::corrupt_state, "token payload does not match the prompt");
     if (rec.cached_tokens > rec.prompt_token_count)
       return Result<PersistedState>::err(ErrorCode::corrupt_state, "cached_tokens exceeds prompt length");
   }
@@ -252,11 +317,22 @@ Result<PersistedState> deserialize_state(const std::vector<std::uint8_t>& blob) 
 Result<void> FilePersistence::save(const PersistedState& state, const std::string& path) const {
   auto blob = serialize_state(state);
   if (!blob) return Result<void>::err(blob.error());
-  std::ofstream out(path, std::ios::binary);
-  if (!out) return Result<void>::err(ErrorCode::io_failure, "cannot open file for write");
-  auto& bytes = blob.value();
-  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-  if (!out) return Result<void>::err(ErrorCode::io_failure, "file write failed");
+  // The previous state stays in place until the new one is complete on disk.
+  static std::atomic<unsigned> counter{0};
+#ifdef _WIN32
+  const unsigned long pid = GetCurrentProcessId();
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const std::string tmp = path + "." + std::to_string(pid) + "-" + std::to_string(++counter) + ".tmp";
+  if (!write_file(tmp, blob.value())) {
+    std::remove(tmp.c_str());
+    return Result<void>::err(ErrorCode::io_failure, "file write failed");
+  }
+  if (!replace_file(tmp, path)) {
+    std::remove(tmp.c_str());
+    return Result<void>::err(ErrorCode::io_failure, "cannot replace the state file");
+  }
   return Result<void>::ok();
 }
 

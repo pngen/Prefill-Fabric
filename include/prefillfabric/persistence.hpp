@@ -13,9 +13,9 @@
 namespace prefillfabric {
 
 inline constexpr std::uint32_t kPersistenceMagic = 0x50524631u;  // "PRF1"
-inline constexpr std::uint32_t kPersistenceVersion = 2u;
-// Version 1 snapshots are still read. Their request records lack the fields at
-// the end of PersistedRequestRecord, which keep their defaults.
+inline constexpr std::uint32_t kPersistenceVersion = 3u;
+// Version 1 and 2 snapshots are still read. Their request records lack the
+// fields at the end of PersistedRequestRecord, which keep their defaults.
 inline constexpr std::uint32_t kPersistenceVersionMin = 1u;
 
 // Deterministic little-endian byte writer.
@@ -173,6 +173,10 @@ struct PersistedRequestRecord {
   std::uint64_t compute_estimate = 0;
   int max_retries = 2;
   int retries_used = 0;
+  // Since format version 3: the exact device name asked for, and the token
+  // payload of an unfinished request, without which it could not run.
+  std::string device_match;
+  std::vector<std::uint32_t> tokens;
 };
 
 struct PersistedWorkerRecord {
@@ -205,6 +209,9 @@ struct PersistedState {
   std::vector<PersistedWorkerRecord> workers;
   std::vector<PersistedTenantRecord> tenants;
   bool was_clean_shutdown = false;
+  // Clock reading when the state was exported (format version 3). The clock
+  // may start over before the state is loaded.
+  std::int64_t saved_at_ns = 0;
 };
 
 // Serialize to a self-contained, checksummed blob.
